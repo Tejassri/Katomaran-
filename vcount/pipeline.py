@@ -5,9 +5,10 @@ import time
 
 import numpy as np
 
-from .align import align_face, face_quality
+from .align import align_face, pre_quality, sharpness
 from .detector import Detection
 from .recognition import Gallery
+from .source import VideoSource
 from .tracker import Tracker
 from .visits import Visits
 
@@ -47,6 +48,7 @@ class Pipeline:
         self.tracker = Tracker(cfg["track_max_age_s"])
         self.visits = Visits(cfg["exit_grace_s"])
         self.frame_idx = 0
+        self._empty_streak = 0
         self.log.info("start: %d known faces", len(self.gallery.embs))
 
     def process(self, frame, t):
@@ -54,11 +56,12 @@ class Pipeline:
         if (self.frame_idx - 1) % self.skip:
             return  # detection runs on every `detection_frame_skip`-th frame
 
-        dets = self.detector.detect(frame)
-        if not dets:
-            # Nothing found: try the mirror image as well. The detector misses more faces turned to
-            # one side than to the other, and mirroring swaps the sides.
-            dets = unmirror(self.detector.detect(np.ascontiguousarray(frame[:, ::-1])), frame.shape[1])
+        if hasattr(self.detector, "detect_mirrored"):
+            allow_mirror = bool(self.tracker.tracks) or (self._empty_streak % 3 == 0)
+            dets = self.detector.detect_mirrored(frame, allow_mirror=allow_mirror)
+        else:
+            dets = self.detector.detect(frame)
+        self._empty_streak = 0 if dets else (self._empty_streak + 1)
         dets = [d for d in dets if d.size >= self.min_face_px]
         matched, new, removed = self.tracker.update(dets, t)
         for tr in new:
@@ -76,17 +79,18 @@ class Pipeline:
             )
             if ev:
                 self.store.add_event(ev)
-                self.store.save_frame(frame, ev)
         for ev in self.visits.expire(t):
             self.store.add_event(ev)
-            self.store.save_frame(frame, ev)
         self.store.flush()
 
     def _recognise(self, tr, frame, t):
+        pq = pre_quality(tr.det)
+        if pq < self.registration_min_quality:
+            return  # small, low-conf or side-on: skip warpAffine and Laplacian
         aligned = align_face(frame, tr.det)
-        quality = face_quality(tr.det, aligned)
+        quality = min(pq, sharpness(aligned))
         if quality < self.registration_min_quality:
-            return  # blurry, small or side-on: wait for a better crop
+            return  # blurry: wait for a better crop
         emb = self.embedder.embed(aligned)
         best_id, sim = self.gallery.match(emb)
         self.log.info("t=%.2f embedding track=%d quality=%.2f best=%s sim=%.3f", t, tr.track_id, quality, best_id, sim)
@@ -117,23 +121,30 @@ class Pipeline:
         self.store.flush()
 
 
-PREFETCH_FRAMES = 48  # two seconds of 25 fps video, so a slow detector frame never stalls the decoder
+PREFETCH_FRAMES = 2  # keep 1-2 decoded frames ahead without buffering gigabytes or inflating latency
 END = object()
 
 
 class Prefetcher:
     """Reads the source on a background thread, up to `depth` frames ahead of the frame loop."""
 
-    def __init__(self, source, depth=PREFETCH_FRAMES):
+    def __init__(self, source, depth=PREFETCH_FRAMES, skip=1):
         self.source = source
+        self.skip = max(1, int(skip))
+        self._can_skip_decode = isinstance(source, VideoSource) and self.skip > 1
         self.queue = queue.Queue(maxsize=depth)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._read, daemon=True)
         self._thread.start()
 
     def _read(self):
+        idx = 0
         while not self._stop.is_set():
-            item = self.source.read(timeout=0.5)
+            if self._can_skip_decode:
+                item = self.source.read(timeout=0.5, decode=(idx % self.skip == 0))
+                idx += 1
+            else:
+                item = self.source.read(timeout=0.5)
             if item is None and self.source.ended:
                 item = END
             while not self._stop.is_set():
@@ -160,7 +171,7 @@ class Prefetcher:
 def run(pipeline, source, stop):
     """Frame loop. Returns the metrics.json dict."""
     latencies, done = [], []  # per frame: read-to-finished in ms, finish time in s since start
-    frames = Prefetcher(source)
+    frames = Prefetcher(source, skip=getattr(pipeline, "skip", 1))
     ended = False
     start = time.perf_counter()
     try:

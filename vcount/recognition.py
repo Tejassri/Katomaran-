@@ -28,17 +28,25 @@ class Gallery:
         self.threshold = threshold
         self.max_per_id = max_per_id
         self.embs = {}  # face_id -> list of embeddings; index 0 is the registration embedding
+        self._per_id_mat = {}
         self._matrix = None
 
     def add(self, face_id, emb):
         lst = self.embs.setdefault(face_id, [])
-        lst.append(emb.astype(np.float32))
+        lst.append(np.asarray(emb, dtype=np.float32))
         if len(lst) > self.max_per_id:
-            lst = lst[:1] + lst[2:]  # keep the registration embedding, drop the oldest extra
+            del lst[1]  # keep the registration embedding, drop the oldest extra
+        self._per_id_mat.pop(face_id, None)
         self._matrix = None
 
     def similarity(self, face_id, emb):
-        return float(np.max(np.stack(self.embs[face_id]) @ emb)) if face_id in self.embs else -1.0
+        if face_id not in self.embs:
+            return -1.0
+        mat = self._per_id_mat.get(face_id)
+        if mat is None:
+            mat = np.stack(self.embs[face_id])
+            self._per_id_mat[face_id] = mat
+        return float(np.max(mat @ emb))
 
     def match(self, emb):
         """Best (face_id, similarity); face_id is None when nothing reaches the threshold."""

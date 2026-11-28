@@ -38,19 +38,29 @@ class Tracker:
 
     def update(self, dets, t):
         """Associate detections with tracks. Returns (matched tracks, new tracks, removed tracks)."""
-        matched, used = [], set()
+        matched, matched_ti, used = [], set(), set()
         if self.tracks and dets:
             m = iou([tr.det.bbox for tr in self.tracks], [d.bbox for d in dets])
-            # ponytail: greedy matching by IoU; Hungarian only matters in dense crowds.
-            for ti, di in sorted(np.argwhere(m >= self.iou_threshold), key=lambda p: -m[p[0], p[1]]):
-                tr = self.tracks[ti]
-                if di in used or tr in matched:
-                    continue
-                tr.det, tr.last_t = dets[di], t
-                matched.append(tr)
-                used.add(di)
+            # greedy matching by IoU; Hungarian only matters in dense crowds.
+            candidates = np.argwhere(m >= self.iou_threshold)
+            if len(candidates):
+                order = np.argsort(-m[candidates[:, 0], candidates[:, 1]])
+                for ti, di in candidates[order]:
+                    ti_i, di_i = int(ti), int(di)
+                    if di_i in used or ti_i in matched_ti:
+                        continue
+                    tr = self.tracks[ti_i]
+                    tr.det, tr.last_t = dets[di_i], t
+                    matched.append(tr)
+                    matched_ti.add(ti_i)
+                    used.add(di_i)
 
         new = [Track(next(self._ids), d, t, t, d.bbox.copy()) for i, d in enumerate(dets) if i not in used]
-        removed = [tr for tr in self.tracks if tr not in matched and t - tr.last_t > self.max_age_s]
-        self.tracks = [tr for tr in self.tracks if tr not in removed] + new
+        kept, removed = [], []
+        for ti_i, tr in enumerate(self.tracks):
+            if ti_i not in matched_ti and t - tr.last_t > self.max_age_s:
+                removed.append(tr)
+            else:
+                kept.append(tr)
+        self.tracks = kept + new
         return matched, new, removed

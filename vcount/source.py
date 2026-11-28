@@ -24,14 +24,19 @@ class VideoSource:
         self.frames_read = 0
         self.ended = False
 
-    def read(self, timeout=None):
+    def read(self, timeout=None, decode=True):
         """(frame, video_time_s, read_time) or None at the end of the file. Video time is the frame's PTS."""
-        ok, frame = self.cap.read()
+        if decode:
+            ok, frame = self.cap.read()
+        else:
+            ok = self.cap.grab()
+            frame = None
         if not ok:
             self.ended = True
             return None
         self.frames_read += 1
-        return frame, self.cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0, time.perf_counter()
+        pts = self.cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0 if decode else 0.0
+        return frame, pts, time.perf_counter()
 
     def close(self):
         self.cap.release()
